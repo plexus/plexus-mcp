@@ -1,0 +1,8 @@
+{:paths ["src" "resources"]
+ :deps
+ {co.gaiwan/mcp-sdk {:local/root "/home/arne/Gaiwan/mcp-sdk"}}
+
+ :aliases
+ {:dev
+  {:extra-paths ["dev"]
+   :extra-deps  {org.clojure/tools.namespace {:mvn/version "1.5.0"}}}}}
