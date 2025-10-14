@@ -4,8 +4,7 @@
   (try
     ((requiring-resolve 'net.arnebrasseur.my-mcp/start!))
     (catch Exception e
-      (println e)))
-  ((requiring-resolve 'co.gaiwan.mcp.config/print-table)))
+      (println e))))
 
 (defn refresh []
   ((requiring-resolve 'clojure.tools.namespace.repl/set-refresh-dirs)

@@ -2,14 +2,24 @@
   (:require
    [clojure.java.io :as io]
    [clojure.string :as str]
-   [co.gaiwan.mcp.config :as config]
+   [co.gaiwan.mcp :as mcp]
    [co.gaiwan.mcp.lib.nrepl-client :as nrepl]
    [co.gaiwan.mcp.state :as state]
-   [lambdaisland.log4j2 :as log]))
+   [lambdaisland.log4j2 :as log])
+  (:import
+   (clojure.lang LineNumberingPushbackReader)))
+
+(defn find-root [{:keys [state session-id params] :as req}]
+  (let [roots (get-in @state [:sessions session-id :roots])
+        project-root (get-in params [:arguments :project_root])]
+    (some #(when (and % (nrepl/nrepl-port %)) %)
+          (cons project-root (keep :uri roots)))))
 
 (defn handle-eval [conn root code]
   (let [msgs @(nrepl/send-msg conn {:op "eval" :code code})
-        repl-log (io/file root "repl_sessions/mcp_repl_log.clj")]
+        repl-log (if (.exists (io/file root "repl-sessions"))
+                   (io/file root "repl-sessions/mcp_repl_log.clj")
+                   (io/file root "repl_sessions/mcp_repl_log.clj"))]
     (.mkdirs (io/file (.getParent repl-log)))
     (with-open [w (io/writer repl-log :append true)]
       (.write w (str ";;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;; " (java.time.Instant/now) "\n"))
@@ -35,67 +45,69 @@
      :text message}]
    :isError false})
 
+(defn ensure-conn [{:keys [root state session-id]}]
+  (let [{:keys [nrepl-conn]} (get-in @state [:sessions session-id])]
+    (or nrepl-conn
+        (when-let [port (nrepl/nrepl-port root)]
+          (let [conn (nrepl/new-session (nrepl/connect {:host "127.0.0.1" :port port}))]
+            (swap! state assoc-in [:sessions session-id :nrepl-conn] conn)
+            conn)))))
+
 (state/add-tool
  {:name "clojure_eval"
   :title "Evaluate Clojure code using a connected REPL"
   :description "This MCP tool, named `clojure_eval`, evaluates Clojure code expressions. It's designed to execute and test Clojure code snippets within the current namespace.
 
-;; ## Key Features
+## Key Features
 
-;; The tool's single parameter, `code`, takes a string containing the Clojure expression(s) you want to evaluate.
+The tool's single parameter, `code`, takes a string containing the Clojure expression(s) you want to evaluate.
 
-;; * **Execution**: The tool evaluates the Clojure expression you provide. For instance, inputting "(+ 1 2)" will return `3`.
-;; * **Multiple Expressions**: You can send multiple expressions in a single call. The tool will evaluate each one individually, and the results will be clearly separated in the output.
-;; * **Code Reloading**: When using the require function to reload a namespace, always use the :reload option. For example: `(require '[your.namespace :reload])`. This ensures that you're using the most up-to-date version of the code.
+* **Execution**: The tool evaluates the Clojure expression you provide. For instance, inputting "(+ 1 2)" will return `3`.
+* **Multiple Expressions**: You can send multiple expressions in a single call. The tool will evaluate each one individually, and the results will be clearly separated in the output.
+* **Code Reloading**: When using the require function to reload a namespace, always use the :reload option. For example: `(require '[your.namespace :reload])`. This ensures that you're using the most up-to-date version of the code.
 
-;; ## Example Uses
+## Example Uses
 
-;; * Define a function, then test in on literal data
+* Define a function, then test in on literal data
 
-;; ```
-;; (defn my-function [s m]
-;;   ,,,)
+```
+(defn my-function [s m]
+  ,,,)
 
-;; (my-function \"foo\" {:bar 123})
-;; ```
+(my-function \"foo\" {:bar 123})
+```
 
-;; * Inspect system state
+* Inspect system state
 
-;; ```
-;; (:connections @your.namespace/state-atom)
-;; ```
-
-
-;; "
+```
+(:connections @your.namespace/state-atom)
+```
+"
   :schema (malli.json-schema/transform
            [:map
             [:code {:description "Clojure code to execute"} string?]
             [:project_root
              {:description "Path of the root of the project, to find the .nrepl-port file."} string?]])
   :tool-fn
-  (fn tool-fn [{:keys [state session-id]} {:keys [code project_root]}]
+  (fn tool-fn [{:keys [state session-id] :as req}
+               {:keys [code project_root] :as args}]
     (log/debug :eval/called {:code code})
     (try
-      (let [{:keys [nrepl-conn roots]} (get-in @state [:sessions session-id])
-            res (cond
-                  (not (or project_root roots))
-                  (error-response "Client did not announce roots, can't find nrepl instance to connect to.")
-
-                  (not nrepl-conn)
-                  (if-let [[root port] (some #(when-let [port (nrepl/nrepl-port %)]
-                                                [% port]) (cons project_root (keep :uri roots)))]
-                    (let [conn (nrepl/new-session (nrepl/connect {:host "127.0.0.1" :port port}))]
-                      (swap! state assoc-in [:sessions session-id :nrepl-conn] conn)
-                      (handle-eval conn root code))
-                    (error-response (str "No valid root in " (cons project_root roots))))
-
-                  :else
-                  (handle-eval nrepl-conn code))]
-        (log/debug :eval/res res)
-        res)
+      (let [root (find-root req)
+            conn (ensure-conn {:root root
+                               :state state
+                               :session-id session-id})]
+        (if conn
+          (let [res (handle-eval conn root code)]
+            (log/debug :eval/res res)
+            res)
+          (error-response (str "Failed to find nREPL connection in any of the roots: "
+                               {:mcp/roots (get-in @state [:sessions session-id :roots])
+                                :project/root project_root}))))
       (catch Exception e
         (log/error :eval/failed {} :exception e))))})
 
+#_
 (state/add-tool
  {:name "clojure_find_vars"
   :title "Find matching public vars (functions or globals) in Clojure"
@@ -124,5 +136,151 @@
                  var-name)))}]
      :isError false})})
 
+(defn ns->path
+  [ns-symbol]
+  (-> (str ns-symbol)
+      (str/replace #"\." "/")
+      (str/replace #"-" "_")
+      ))
+
+(defn find-var-start-end [var res]
+  (let [rdr (LineNumberingPushbackReader. (io/reader res))]
+    (loop [[f s] (read+string rdr false nil)]
+      (when f
+        (if (and (list? f) (= var (some #(when (symbol? %) %) (next f))))
+          [(:line (meta f))
+           (+ (:line (meta f)) (count (re-seq #"\R" s)))
+           f
+           s]
+          (recur (read+string rdr false nil)))))))
+
+(state/add-tool
+ {:name "clojure_find_var"
+  :title "Find the definition of a single var"
+  :description "Given a namespace and var/function name, returns the full form.
+  Can be used for def/defn/defmacro/deftest/defstyled, etc."
+  :schema (malli.json-schema/transform
+           [:map
+            [:project_root {:description "Path of the root of the project, to find the .nrepl-port file."} string?]
+            [:ns {:description "Namespace name, uses dots and dashes as separators, e.g. `com.acme.cool-widget`"} string?]
+            [:var {:description "Var name, e.g. `juxt`, `get-cool-widgets`"} string?]])
+  :tool-fn
+  (fn [{:keys [state session-id] :as req} {:keys [project_root ns var]}]
+    (try
+      (let [root (find-root req)
+            conn (ensure-conn {:root root
+                               :state state
+                               :session-id session-id})]
+        (if-not conn
+          (error-response (str "Failed to find nREPL connection in any of the roots: "
+                               {:mcp/roots (get-in @state [:sessions session-id :roots])
+                                :project/root project_root}))
+          (let [path (ns->path ns)
+                file (first (map
+                             #(:resource-path (first (doto @(nrepl/send-msg conn {:op "resource" :name (doto (str path %) prn)}) prn)))
+                             [".clj" ".cljc" ".cljs"]))
+                _ (prn "FILE" file)
+                file (io/file file)
+                [_ _ _ form-string] (find-var-start-end (symbol var) file)
+                ]
+
+            {:content
+             [{:type "text"
+               :text (str "```\n" form-string "\n```")}]
+             :isError false}
+            )))
+      (catch Exception e
+        (log/error :find-var/failed {} :exception e))))})
+
+(state/add-tool
+ {:name "clojure_replace_var"
+  :title "Replace a single clojure top level def/defn/defmacro/... form"
+  :description "Given a namespace and var/function name, and the new version as
+  a complete form, update the file, then reload it. ALWAYS USE THIS TOOL TO EDIT
+  CLOJURE FUNCTIONS. It makes sure the right file is updated in the right
+  location, and it ensures that the form is well formed and does not contain
+  syntax errors. It will attempt auto-correction of unbalanced parentheses, and
+  it will take care of reloading the namespace after the change is made, so the
+  REPL state stays up to date. If this causes a load error, the change will be
+  rolled back. You will be informed if the operation succeeded or not, and if
+  not, what the problem is, so you can attempt to fix it."
+  :schema (malli.json-schema/transform
+           [:map
+            [:project_root {:description "Path of the root of the project, to find the .nrepl-port file."} string?]
+            [:ns {:description "Namespace name, uses dots and dashes as separators, e.g. `com.acme.cool-widget`"} string?]
+            [:var {:description "Var name, e.g. `juxt`, `get-cool-widgets`"} string?]
+            [:form {:description "Full form, fully formatted. Can be any type of top-level named definition, e.g.
+```
+(defn get-cool-widgets
+  \"Docs go here\"
+  [arg & more]
+  (call-other-fn arg))
+
+(def ^:dynamic *thing* 123)
+
+(deftest my-test
+  (is (= 1 1)))
+
+(o/defstyled my-component :div
+  :blue
+  ([arg]
+   [:<> \"Hello\"]))
+```
+"} string?]])
+  :tool-fn
+  (fn [{:keys [state session-id] :as req} {:keys [project_root ns var form]}]
+    (try
+      (let [root (find-root req)
+            conn (ensure-conn {:root root
+                               :state state
+                               :session-id session-id})]
+        (if-not conn
+          (error-response (str "Failed to find nREPL connection in any of the roots: "
+                               {:mcp/roots (get-in @state [:sessions session-id :roots])
+                                :project/root project_root}))
+          (let [path (ns->path ns)
+                file (first (map
+                             #(:resource-path (first (doto @(nrepl/send-msg conn {:op "resource" :name (doto (str path %) prn)}) prn)))
+                             [".clj" ".cljc" ".cljs"]))
+                file (io/file file)
+                orig (slurp file)
+                [start end] (find-var-start-end (symbol var) file)
+                lines (str/split (slurp file) #"\R")]
+            (spit file
+                  (str/join "\n"
+                            (concat
+                             (take (dec start) lines)
+                             [form]
+                             (drop end lines))))
+            (let [res @(nrepl/send-msg conn {:op "eval" :code (str "(require '" ns " :reload)")})]
+              (if-let [err (some :err res)]
+                {:content
+                 [{:type "text"
+                   :text (str "Namespace failed to reload, change reverted. Error: " err)}]
+                 :isError true}
+                {:content
+                 [{:type "text"
+                   :text (str "Updated " ns "/" var ":\n```\n" form "\n```")}]
+                 :isError false})))))
+      (catch Exception e
+        (log/error :replace-var/failed {} :exception e))))})
+
 (defn start! []
-  (config/start! [:system/http :system/watch-state]))
+  (mcp/run-http! {:port 4900}))
+
+(comment
+
+
+  (def conn (-> @state/state :sessions vals rand-nth :nrepl-conn))
+
+
+  {:content
+   [{:type "text"
+     :text (str
+            (vec
+             (for [ns (all-ns)
+                   [_ var] (ns-publics ns)
+                   :let [var-name (str var)]
+                   :when (clojure.string/includes? var-name partial-name)]
+               var-name)))}]
+   :isError false})
