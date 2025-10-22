@@ -5,6 +5,7 @@
    [co.gaiwan.mcp :as mcp]
    [co.gaiwan.mcp.lib.nrepl-client :as nrepl]
    [co.gaiwan.mcp.state :as state]
+   [net.arnebrasseur.fix-parens :as fix-parens]
    [lambdaisland.log4j2 :as log])
   (:import
    (clojure.lang LineNumberingPushbackReader)))
@@ -15,13 +16,16 @@
     (some #(when (and % (nrepl/nrepl-port %)) %)
           (cons project-root (keep :uri roots)))))
 
-(defn handle-eval [conn root code]
-  (let [msgs @(nrepl/send-msg conn {:op "eval" :code code})
-        repl-log (if (.exists (io/file root "repl-sessions"))
+(defn repl-log-writer [root]
+  (let [repl-log (if (.exists (io/file root "repl-sessions"))
                    (io/file root "repl-sessions/mcp_repl_log.clj")
                    (io/file root "repl_sessions/mcp_repl_log.clj"))]
     (.mkdirs (io/file (.getParent repl-log)))
-    (with-open [w (io/writer repl-log :append true)]
+    (io/writer repl-log :append true)))
+
+(defn handle-eval [conn root code]
+  (let [msgs @(nrepl/send-msg conn {:op "eval" :code code})]
+    (with-open [w (repl-log-writer root)]
       (.write w (str ";;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;; " (java.time.Instant/now) "\n"))
       (.write w code)
       (.write w "\n")
@@ -98,7 +102,7 @@ The tool's single parameter, `code`, takes a string containing the Clojure expre
                                :state state
                                :session-id session-id})]
         (if conn
-          (let [res (handle-eval conn root code)]
+          (let [res (handle-eval conn root (fix-parens/fix-parens code))]
             (log/debug :eval/res res)
             res)
           (error-response (str "Failed to find nREPL connection in any of the roots: "
@@ -140,8 +144,7 @@ The tool's single parameter, `code`, takes a string containing the Clojure expre
   [ns-symbol]
   (-> (str ns-symbol)
       (str/replace #"\." "/")
-      (str/replace #"-" "_")
-      ))
+      (str/replace #"-" "_")))
 
 (defn find-var-start-end [var res]
   (let [rdr (LineNumberingPushbackReader. (io/reader res))]
@@ -177,18 +180,14 @@ The tool's single parameter, `code`, takes a string containing the Clojure expre
                                 :project/root project_root}))
           (let [path (ns->path ns)
                 file (first (map
-                             #(:resource-path (first (doto @(nrepl/send-msg conn {:op "resource" :name (doto (str path %) prn)}) prn)))
+                             #(:resource-path (first @(nrepl/send-msg conn {:op "resource" :name (str path %)})))
                              [".clj" ".cljc" ".cljs"]))
-                _ (prn "FILE" file)
                 file (io/file file)
-                [_ _ _ form-string] (find-var-start-end (symbol var) file)
-                ]
-
+                [_ _ _ form-string] (find-var-start-end (symbol var) file)]
             {:content
              [{:type "text"
                :text (str "```\n" form-string "\n```")}]
-             :isError false}
-            )))
+             :isError false})))
       (catch Exception e
         (log/error :find-var/failed {} :exception e))))})
 
@@ -233,31 +232,106 @@ The tool's single parameter, `code`, takes a string containing the Clojure expre
       (let [root (find-root req)
             conn (ensure-conn {:root root
                                :state state
-                               :session-id session-id})]
+                               :session-id session-id})
+            form (fix-parens/fix-parens form)]
         (if-not conn
           (error-response (str "Failed to find nREPL connection in any of the roots: "
                                {:mcp/roots (get-in @state [:sessions session-id :roots])
                                 :project/root project_root}))
           (let [path (ns->path ns)
                 file (first (map
-                             #(:resource-path (first (doto @(nrepl/send-msg conn {:op "resource" :name (doto (str path %) prn)}) prn)))
+                             #(:resource-path (first @(nrepl/send-msg conn {:op "resource" :name (str path %)})))
                              [".clj" ".cljc" ".cljs"]))
                 file (io/file file)
                 orig (slurp file)
                 [start end] (find-var-start-end (symbol var) file)
                 lines (str/split (slurp file) #"\R")]
+            (if-not (and start end)
+              {:content
+               [{:type "text"
+                 :text (str "Function " var " not found in " ns)}]
+               :isError true}
+              (do
+                (spit file
+                      (str/join "\n"
+                                (concat
+                                 (take (dec start) lines)
+                                 [form]
+                                 (drop end lines))))
+                (let [res @(nrepl/send-msg conn {:op "eval" :code (str "(require '" ns " :reload)")})]
+                  (if-let [err (some :err res)]
+                    (do
+                      (spit file orig)
+                      {:content
+                       [{:type "text"
+                         :text (str "Namespace failed to reload, change reverted. Error: " err)}]
+                       :isError true})
+                    {:content
+                     [{:type "text"
+                       :text (str "Updated " ns "/" var ":\n```\n" form "\n```")}]
+                     :isError false})))))))
+      (catch Exception e
+        (log/error :replace-var/failed {} :exception e))))})
+
+(state/add-tool
+ {:name "clojure_add_var"
+  :title "Add a single clojure top level def/defn/defmacro/... form to a namespace"
+  :description "Given a namespace name, and a new top-level form add it to the
+  end of the namespace, then reload it. It will attempt auto-correction of
+  unbalanced parentheses, and it will take care of reloading the namespace after
+  the change is made, so the REPL state stays up to date. If this causes a load
+  error, the change will be rolled back. You will be informed if the operation
+  succeeded or not, and if not, what the problem is, so you can attempt to fix
+  it."
+  :schema (malli.json-schema/transform
+           [:map
+            [:project_root {:description "Path of the root of the project, to find the .nrepl-port file."} string?]
+            [:ns {:description "Namespace name, uses dots and dashes as separators, e.g. `com.acme.cool-widget`"} string?]
+            [:form {:description "Full form, fully formatted. Can be any type of top-level named definition, e.g.
+```
+(defn get-cool-widgets
+  \"Docs go here\"
+  [arg & more]
+  (call-other-fn arg))
+```
+"} string?]])
+  :tool-fn
+  (fn [{:keys [state session-id] :as req} {:keys [project_root ns var form]}]
+    (try
+      (let [root (find-root req)
+            conn (ensure-conn {:root root
+                               :state state
+                               :session-id session-id})
+            form (fix-parens/fix-parens form)]
+        (if-not conn
+          (error-response (str "Failed to find nREPL connection in any of the roots: "
+                               {:mcp/roots (get-in @state [:sessions session-id :roots])
+                                :project/root project_root}))
+          (let [path (ns->path ns)
+                file (first (map
+                             #(:resource-path (first @(nrepl/send-msg conn {:op "resource" :name (str path %)})))
+                             [".clj" ".cljc" ".cljs"]))
+                file (io/file file)
+                orig (slurp file)]
+            (with-open [w (repl-log-writer root)]
+              (.write w (str ";;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;; " (java.time.Instant/now) "\n"))
+              (.write w (str ";; replacing " ns "/" var))
+              (.write w (str "(in-ns '" ns ")\n"))
+              (.write w (str form "\n\n")))
+
             (spit file
-                  (str/join "\n"
-                            (concat
-                             (take (dec start) lines)
-                             [form]
-                             (drop end lines))))
+                  (str
+                   (str/trim orig)
+                   "\n\n"
+                   (str/trim form)))
             (let [res @(nrepl/send-msg conn {:op "eval" :code (str "(require '" ns " :reload)")})]
               (if-let [err (some :err res)]
-                {:content
-                 [{:type "text"
-                   :text (str "Namespace failed to reload, change reverted. Error: " err)}]
-                 :isError true}
+                (do
+                  (spit file orig)
+                  {:content
+                   [{:type "text"
+                     :text (str "Namespace failed to reload, change reverted. Error: " err)}]
+                   :isError true})
                 {:content
                  [{:type "text"
                    :text (str "Updated " ns "/" var ":\n```\n" form "\n```")}]
